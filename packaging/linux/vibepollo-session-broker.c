@@ -257,7 +257,19 @@ static bool hyprland_kms_identity(const struct session_identity *identity) {
 }
 
 static bool valid_backend_identity(const struct session_identity *identity) {
-  if (!strcmp(identity->backend, "kwin")) return !identity->compositor[0];
+  if (!strcmp(identity->backend, "kwin")) {
+    if (!identity->compositor[0]) return true;
+    if (strcmp(identity->role, "greeter") || strcmp(identity->user, "sddm") ||
+        strncmp(identity->compositor, "sddm-", 5)) return false;
+    char numbers[64] = {0};
+    if (!copy_field(numbers, sizeof(numbers), identity->compositor + 5, false)) return false;
+    char *separator = strchr(numbers, '-');
+    if (!separator) return false;
+    *separator++ = 0;
+    unsigned long pid = 0, start = 0;
+    return numbers[0] >= '1' && numbers[0] <= '9' && separator[0] >= '1' && separator[0] <= '9' &&
+           parse_number(numbers, 1, INT_MAX, &pid) && parse_number(separator, 1, ULONG_MAX, &start);
+  }
   const size_t length = strlen(identity->compositor);
   if (!hyprland_kms_identity(identity) || length < 36 || identity->compositor[32] != '-' ||
       !strncmp(identity->compositor, "00000000000000000000000000000000", 32)) return false;
@@ -585,11 +597,12 @@ static bool drop_to_session(const struct session_identity *identity) {
 
 static bool display_argument_is_safe(const char *argument) {
   static const char pattern[] =
-    "^output\\.[A-Za-z0-9_-]+\\.(enable|disable|"
+    "^(output\\.Virtual-[1-9][0-9]*\\.wcg\\.(enable|disable)|"
+    "output\\.[A-Za-z0-9_-]+\\.(enable|disable|"
     "rotation\\.(none|left|inverted|right|flipped|flipped90|flipped180|flipped270)|"
     "vrrpolicy\\.always|hdr\\.(enable|disable)|"
     "mode\\.[A-Za-z0-9_-]+|scale\\.[0-9]+(\\.[0-9]+)?|position\\.-?[0-9]+,-?[0-9]+|"
-    "priority\\.[0-9]+|addCustomMode\\.[1-9][0-9]*\\.[1-9][0-9]*\\.[1-9][0-9]*\\.reduced)$";
+    "priority\\.[0-9]+|addCustomMode\\.[1-9][0-9]*\\.[1-9][0-9]*\\.[1-9][0-9]*\\.reduced))$";
   regex_t expression;
   if (!safe_text(argument, 512, false) || regcomp(&expression, pattern, REG_EXTENDED | REG_NOSUB)) return false;
   const bool matches = regexec(&expression, argument, 0, NULL, 0) == 0;

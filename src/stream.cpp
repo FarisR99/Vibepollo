@@ -683,7 +683,18 @@ namespace stream {
       std::string ping_payload;
 
       std::uint32_t lowseq;
+#ifdef _WIN32
+      // The UDP sender owns this unwrapped clock for the lifetime of the session.
+      std::optional<std::int64_t> last_sent_rtp_tick;
+#endif
       udp::endpoint peer;
+      // Send failure reporting is owned by the video broadcast thread.
+      std::chrono::steady_clock::time_point next_send_failure_log {std::chrono::steady_clock::time_point::min()};
+      std::uint64_t failed_video_frames_since_log {0};
+#ifdef _WIN32
+      // Owned by the video broadcast thread.
+      video_send_fallback_t send_fallback;
+#endif
 
       std::optional<crypto::cipher::gcm_t> cipher;
       std::uint64_t gcm_iv_counter;
@@ -691,6 +702,7 @@ namespace stream {
       safe::mail_raw_t::event_t<bool> idr_events;
       safe::mail_raw_t::event_t<std::pair<int64_t, int64_t>> invalidate_ref_frames_events;
       safe::mail_raw_t::event_t<int> bitrate_events;
+      int bitrate_limit_kbps = video::policy::MAX_ENCODER_BITRATE_KBPS;
       // HTTP bitrate control is concurrent with the UDP sender.
       std::atomic<int> pacing_bitrate_kbps {0};
 
@@ -922,7 +934,8 @@ namespace stream {
       for (auto *session : *ctx.control_server._sessions) {
         if (session) {
           sessions.push_back({session->device_uuid, session->config.monitor.bitrate, session->config.monitor.client_requested_bitrate,
-                              session->video.pacing_bitrate_kbps, session->video.idr_events, session->video.bitrate_events});
+                              session->video.pacing_bitrate_kbps, session->video.idr_events, session->video.bitrate_events,
+                              session->video.bitrate_limit_kbps});
         }
       }
       return action(sessions);
@@ -936,7 +949,7 @@ namespace stream {
     broadcast_controls.request_idr_for_all_sessions();
   }
 
-  int set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps) {
+  bitrate_update_t set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps) {
     return broadcast_controls.set_bitrate_for_sessions(client_uuid, bitrate_kbps);
   }
 
@@ -2112,7 +2125,7 @@ namespace stream {
           // The gamepad feedback queues below are drained only by this loop, so a
           // session with a controller attached needs the short wait too: a Steam
           // haptic click or a rumble stop must not sit for up to 150 ms.
-          haptics_client |= (session->config.mlFeatureFlags & ML_FF_HAPTICS_PCM) != 0 ||
+          haptics_client |= (session->config.mlFeatureFlags & (ML_FF_HAPTICS_PCM | controller_speaker_pcm::session_feature)) != 0 ||
                             input::has_gamepad(session->input);
 
           if (now > session->pingTimeout) {
@@ -2394,12 +2407,14 @@ namespace stream {
     logging::min_max_avg_periodic_logger<double> frame_burst_rate_logger(debug, "Network: frame send burst rate (100+ packets)", "Mbps");
     logging::min_max_avg_periodic_logger<double> detail_fec_coverage_logger(debug, "PyroWave: detail packets protected", "%");
     auto next_burst_detail_log = std::chrono::steady_clock::now();
-    auto next_send_failure_log = std::chrono::steady_clock::time_point {};
-    std::uint64_t failed_video_frames = 0;
     struct video_send_failed_t {
       bool cancelled;
       unsigned block;
       std::size_t packets_accepted;
+      std::size_t batch_packets {0};
+      bool used_fallback {false};
+      int batch_error {0};
+      int datagram_error {0};
     };
 
     crypto::aes_t iv(12);
@@ -2471,6 +2486,13 @@ namespace stream {
       }
 
       auto lowseq = session->video.lowseq;
+#ifdef _WIN32
+      auto &send_fallback = session->video.send_fallback;
+      const bool send_individually = send_fallback.send_individually(packet_pop_timestamp);
+      bool segmented_would_block = false;
+#else
+      constexpr bool send_individually = false;
+#endif
       const auto send_cancelled = [&] {
         return shutdown_event->peek() || session->shutdown_event->peek() ||
                session->state.load(std::memory_order_acquire) == session::state_e::STOPPING;
@@ -2654,8 +2676,16 @@ namespace stream {
       BOOST_LOG(verbose) << "Generating "sv << fec_blocks_needed << " FEC blocks"sv;
 
       std::size_t frame_packets_accepted = 0;
+#ifdef _WIN32
+      std::int64_t frame_rtp_tick = 0;
+#endif
       const auto bytes_per_packet = blocksize + (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
       auto account_accepted_packets = util::fail_guard([&] {
+#ifdef _WIN32
+        if (frame_packets_accepted != 0) {
+          session->video.last_sent_rtp_tick = frame_rtp_tick;
+        }
+#endif
         // These counters feed session-history bitrate. Preserve actual socket
         // traffic even when only a prefix of the frame was accepted.
         session->stats.packets_sent.fetch_add(frame_packets_accepted, std::memory_order_relaxed);
@@ -2663,7 +2693,7 @@ namespace stream {
       });
 
       try {
-        // Keep zero's legacy timing. Explicit ceilings count the
+        // Keep the legacy default pace for ordinary streams below it. Explicit ceilings count the
         // full video datagram and are never raised to cover encoder/FEC demand:
         // startup and bitrate admission reject demand that cannot fit instead.
         const auto pacing_ceiling = config::stream.pacing_max_bitrate_kbps;
@@ -2671,6 +2701,18 @@ namespace stream {
           pacing_ceiling, blocksize + (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0));
         size_t ratecontrol_packets_in_1ms = std::giga::num * 80 / 100 / 1000 / blocksize / 8;
         ratecontrol_packets_in_1ms = std::max<size_t>(1, ratecontrol_packets_in_1ms);
+        if (!pyrowave_session) {
+          const auto &monitor = session->config.monitor;
+          const auto datagram_bytes = blocksize + (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
+          const auto demand_bps = pacing::nominal_wire_demand_bps(
+            session->video.pacing_bitrate_kbps.load(std::memory_order_relaxed),
+            monitor.framerate, sizeof(video_short_frame_header_t), blocksize - sizeof(video_packet_raw_t),
+            datagram_bytes, config::stream.fec_percentage, session->config.minRequiredFecPackets
+          );
+          const auto bits_per_packet_ms = std::uint64_t(datagram_bytes) * 8 * 1000;
+          const auto demand_packets = (demand_bps + bits_per_packet_ms - 1) / bits_per_packet_ms;
+          ratecontrol_packets_in_1ms = std::max(ratecontrol_packets_in_1ms, static_cast<size_t>(demand_packets));
+        }
         std::size_t ordinary_batch_quantum_packets = 1;
         if (pacing_ceiling > 0 && capped_batch_packets == 0) {
           BOOST_LOG(error) << "Configured pacing ceiling has an invalid video datagram"sv;
@@ -2881,9 +2923,19 @@ namespace stream {
           // had the encode time to deliver those presents.
           packet->frame_timestamp = platf::dxgi::present_timing::refine_send_timestamp(*packet->frame_timestamp);
         }
-#endif
+        // A repeat sent during a capture stall can have a newer stamp than
+        // the recovered image's source time. Advance only the RTP wire clock
+        // in that case and keep the source stamp for timing diagnostics.
+        using rtp_tick = std::chrono::duration<std::int64_t, std::ratio<1, 90000>>;
+        frame_rtp_tick = std::chrono::round<rtp_tick>(*packet->frame_timestamp - video_epoch).count();
+        if (session->video.last_sent_rtp_tick && frame_rtp_tick <= *session->video.last_sent_rtp_tick) {
+          frame_rtp_tick = *session->video.last_sent_rtp_tick + 1;
+        }
+        const auto timestamp = static_cast<std::uint32_t>(frame_rtp_tick);
+#else
         using rtp_tick = std::chrono::duration<uint32_t, std::ratio<1, 90000>>;
         const uint32_t timestamp = std::chrono::round<rtp_tick>(*packet->frame_timestamp - video_epoch).count();
+#endif
 
         // PyroWave record framing: flag the shards that start with a record, where a
         // client that lost a record header resumes parsing.
@@ -3034,10 +3086,17 @@ namespace stream {
               if (!burst_first_send) {
                 burst_first_send = send_start;
               }
+              int datagram_error = 0;
               const auto send_result = send_video_batch(
                 current_batch_size,
                 batch_info.allow_fallback,
-                [&] { return platf::send_batch(batch_info); },
+                [&] {
+                  const bool sent = platf::send_batch(batch_info);
+#ifdef _WIN32
+                  segmented_would_block = batch_info.segmented_send_would_block;
+#endif
+                  return sent;
+                },
                 [&](std::size_t y) {
                   auto send_info = platf::send_info_t {
                     shards.prefix(next_shard_to_send + y),
@@ -3050,9 +3109,13 @@ namespace stream {
                     session->localAddress,
                   };
                   send_info.send_cancelled = send_cancelled;
-                  return platf::send(send_info);
+                  send_info.retry_on_pressure = !send_individually;
+                  const bool sent = platf::send(send_info);
+                  datagram_error = send_info.socket_error;
+                  return sent;
                 },
-                send_cancelled
+                send_cancelled,
+                send_individually
               );
               burst_fallback_batches += send_result.used_fallback;
               frame_packets_accepted += send_result.packets_accepted;
@@ -3063,7 +3126,15 @@ namespace stream {
               ratecontrol_next_frame_start = ratecontrol_frame_start +
                                              frame_pacing_delay(ratecontrol_frame_packets_sent);
               if (!send_result.sent) {
-                throw video_send_failed_t {send_result.cancelled, unsigned(blockIndex), send_result.packets_accepted};
+                throw video_send_failed_t {
+                  send_result.cancelled,
+                  unsigned(blockIndex),
+                  send_result.packets_accepted,
+                  current_batch_size,
+                  send_result.used_fallback,
+                  send_individually ? 0 : batch_info.socket_error,
+                  datagram_error,
+                };
               }
               frame_send_batch_latency_logger.second_point_now_and_log();
               burst_last_return = std::chrono::steady_clock::now();
@@ -3246,6 +3317,11 @@ namespace stream {
           wire_timeline_state.previous_frame = current_wire_frame;
         }
 
+#ifdef _WIN32
+        if (send_fallback.frame_sent(send_individually, std::chrono::steady_clock::now())) {
+          BOOST_LOG(info) << "Windows video UDP: individual sends recovered a frame after segmented sends would block"sv;
+        }
+#endif
         // Update per-session performance counters
         session->stats.frames_sent.fetch_add(1, std::memory_order_relaxed);
         session->stats.last_frame_index.store(packet->frame_index(), std::memory_order_relaxed);
@@ -3255,18 +3331,33 @@ namespace stream {
         // exception path's 100 ms sleep for temporary socket pressure.
         if (!e.cancelled) {
           session->stats.video_send_failures.fetch_add(1, std::memory_order_relaxed);
-          ++failed_video_frames;
+          auto &video = session->video;
+          ++video.failed_video_frames_since_log;
           const auto now = std::chrono::steady_clock::now();
-          if (now >= next_send_failure_log) {
+#ifdef _WIN32
+          send_fallback.frame_failed(send_individually, segmented_would_block, now);
+#endif
+          if (now >= video.next_send_failure_log) {
+            const auto send_path = send_individually ? "individual"sv :
+                                   e.used_fallback   ? "batch fallback"sv :
+                                                       "batch"sv;
             BOOST_LOG(warning) << "Video frame send aborted: frame="sv << packet->frame_index()
                                << "; block="sv << e.block
                                << "; packets accepted in failed batch="sv << e.packets_accepted
-                               << "; failed frames since previous report="sv << failed_video_frames;
-            failed_video_frames = 0;
-            next_send_failure_log = now + 5s;
+                               << "; failed frames since previous report="sv << video.failed_video_frames_since_log
+                               << "; session="sv << session->launch_session_id
+                               << "; send path="sv << send_path
+                               << "; batch packets="sv << e.batch_packets
+                               << "; batch socket error="sv << (e.batch_error ? std::to_string(e.batch_error) : "n/a")
+                               << "; datagram socket error="sv << (e.datagram_error ? std::to_string(e.datagram_error) : "n/a");
+            video.failed_video_frames_since_log = 0;
+            video.next_send_failure_log = now + 5s;
           }
         }
       } catch (const std::exception &e) {
+#ifdef _WIN32
+        send_fallback.frame_failed(send_individually, false, std::chrono::steady_clock::now());
+#endif
         BOOST_LOG(error) << "Broadcast video failed "sv << e.what();
         std::this_thread::sleep_for(100ms);
       }
@@ -3602,7 +3693,7 @@ namespace stream {
     return -1;
   }
 
-  void videoThread(session_t *session) {
+  void videoThread(session_t *session, video::config_t capture_config) {
     platf::set_thread_name("session::video");
     auto fg = util::fail_guard([&]() {
       session::stop(*session);
@@ -3621,7 +3712,7 @@ namespace stream {
     session->video.qos = platf::enable_socket_qos(ref->video_sock.native_handle(), address, session->video.peer.port(), platf::qos_data_type_e::video, session->config.videoQosType != 0);
 
     BOOST_LOG(debug) << "Start capturing Video"sv;
-    video::capture(session->mail, session->config.monitor, session);
+    video::capture(session->mail, std::move(capture_config), session);
   }
 
   void audioThread(session_t *session) {
@@ -4040,6 +4131,9 @@ namespace stream {
       if (!session.stop_reason.compare_exchange_strong(expected, reason)) {
         return;
       }
+      if (session.remote_role == remote_session::role_e::monitor) {
+        nvhttp::notify_remote_monitor_stopping(session.device_uuid, session.remote_role_generation);
+      }
 
       // The first cancellation owns the reason. Publish it and media shutdown
       // before STOPPING lets the control owner detach this session. In
@@ -4149,13 +4243,11 @@ namespace stream {
               config::video.remote_monitor_disconnect_on_client_disconnect,
               client_disconnected)) {
           const auto reason = client_disconnected ? "Remote Monitor client disconnected" : "Remote Monitor stream ended";
-          if (remote_session::release_monitor(session.device_uuid, session.remote_role_generation, reason)) {
-            nvhttp::notify_remote_monitor_released(session.device_uuid, session.remote_role_generation);
-          }
+          nvhttp::end_remote_monitor_transport(session.device_uuid, session.remote_role_generation, reason);
         } else {
           // Retain the exact display and desired mode so this paired client can
           // resume the Remote Monitor without changing any peer's topology.
-          remote_session::notify_monitor_transport_lost(session.device_uuid, session.remote_role_generation);
+          nvhttp::end_remote_monitor_transport(session.device_uuid, session.remote_role_generation);
         }
       } else if (session.remote_role == remote_session::role_e::input && !session.device_uuid.empty()) {
         nvhttp::notify_remote_input_transport_lost(session.device_uuid, session.remote_role_generation);
@@ -4275,12 +4367,18 @@ namespace stream {
       session.input = input::alloc(session.mail, session.config.guide_button, session.config.gcpersist);
       input::update_guide_button_permissions(session.input, session.permission);
 
-      const auto &monitor = session.config.monitor;
+      // The capture thread starts from the negotiated settings. Runtime changes
+      // can arrive as soon as the session is published and use bitrate_events.
+      auto monitor = session.config.monitor;
       const bool pyrowave_session = monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT;
       const auto pacing_bitrate_kbps = pyrowave_session ?
                                          (monitor.client_requested_bitrate > 0 ? monitor.client_requested_bitrate : monitor.bitrate) :
                                          (monitor.bitrate > 0 ? monitor.bitrate : monitor.client_requested_bitrate);
       session.video.pacing_bitrate_kbps.store(pacing_bitrate_kbps, std::memory_order_relaxed);
+      if (pyrowave_session) {
+        session.video.bitrate_limit_kbps = monitor.pyrowave_link_bitrate_limit_kbps > 0 ?
+                                             monitor.pyrowave_link_bitrate_limit_kbps : std::numeric_limits<int>::max();
+      }
       // PyroWave keeps its own pacing; the controller only serves ordinary video.
       session.video.adaptive_pacing_enabled = config::stream.host_adaptive_pacing && !pyrowave_session;
       session.video.adaptive_pacing = pacing::adaptive_pacing_t {session.video.adaptive_pacing_enabled};
@@ -4325,7 +4423,7 @@ namespace stream {
       if (!session.audio_disabled) {
         session.audioThread = std::thread {audioThread, &session};
       }
-      session.videoThread = std::thread {videoThread, &session};
+      session.videoThread = std::thread {videoThread, &session, std::move(monitor)};
 
       session.state.store(state_e::RUNNING, std::memory_order_relaxed);
 
